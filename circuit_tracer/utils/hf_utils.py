@@ -199,6 +199,10 @@ def load_transcoders(
             dtype=dtype,
             device=device,
         )
+    elif model_kind == "mlp":
+        from circuit_tracer.transcoder.mlp_set import MLPSet
+
+        return MLPSet(scan_name=config.get("scan_name"))
     else:
         raise ValueError(f"Unknown model kind: {model_kind}")
 

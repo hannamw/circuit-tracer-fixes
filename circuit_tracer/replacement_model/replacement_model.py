@@ -5,7 +5,7 @@ Unified ReplacementModel interface that supports both nnsight and transformerlen
 from typing import Literal
 import torch
 
-from circuit_tracer.transcoder import TranscoderSet
+from circuit_tracer.transcoder import MLPSet, TranscoderSet
 from circuit_tracer.transcoder.cross_layer_transcoder import CrossLayerTranscoder
 from circuit_tracer.utils import get_default_device
 from circuit_tracer.utils.hf_utils import load_transcoder_from_hub
@@ -72,7 +72,7 @@ class ReplacementModel:
     def from_pretrained_and_transcoders(
         cls,
         model_name: str,
-        transcoders: TranscoderSet | CrossLayerTranscoder,
+        transcoders: TranscoderSet | CrossLayerTranscoder | MLPSet,
         backend: Backend = "transformerlens",
         device: torch.device | None = None,
         dtype: torch.dtype = torch.float32,
@@ -125,7 +125,7 @@ class ReplacementModel:
     def from_config(
         cls,
         config,
-        transcoders: TranscoderSet | CrossLayerTranscoder,
+        transcoders: TranscoderSet | CrossLayerTranscoder | MLPSet,
         backend: Backend = "transformerlens",
         **kwargs,
     ):

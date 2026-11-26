@@ -3,7 +3,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from contextlib import contextmanager
 from functools import partial
-from typing import Callable, Iterator, Literal, cast
+from typing import Any, Callable, Iterator, Literal, cast
 
 import torch
 from torch import nn
@@ -12,11 +12,13 @@ from nnsight.intervention.barrier import Barrier
 from nnsight import TransformersModel, Envoy, save, CONFIG as NNSIGHT_CONFIG
 
 from circuit_tracer.attribution.context_nnsight import AttributionContext
-from circuit_tracer.transcoder import TranscoderSet
+from circuit_tracer.transcoder import MLPSet, TranscoderSet
+from circuit_tracer.transcoder.mlp_set import MLPAttributionOptions, MLPWeights
 from circuit_tracer.transcoder.cross_layer_transcoder import CrossLayerTranscoder
 from circuit_tracer.utils import get_default_device
 from circuit_tracer.utils.hf_utils import load_transcoder_from_hub
 from circuit_tracer.utils.tl_nnsight_mapping import (
+    MLPMapping,
     get_mapping,
     convert_nnsight_config_to_transformerlens,
 )
@@ -30,6 +32,23 @@ Intervention = tuple[
     int | torch.Tensor,
     int | float | torch.Tensor,
 ]
+
+
+def _mlp_weights(mlp: nn.Module, mapping: MLPMapping) -> MLPWeights:
+    """Views of a gated MLP's parameters, in MLPSet's layout."""
+    gate: Any = getattr(mlp, mapping.gate)
+    up: Any = getattr(mlp, mapping.up)
+    down: Any = getattr(mlp, mapping.down)
+    if gate.bias is not None:
+        raise ValueError("MLPSet does not support a gate bias")
+    return MLPWeights(
+        W_in=up.weight,
+        W_out=down.weight.T,  # nn.Linear stores (d_model, d_mlp)
+        b_in=up.bias,
+        b_out=down.bias,
+        W_gate=gate.weight,
+        act_fn=getattr(mlp, mapping.act_fn),
+    )
 
 
 class EnvoyWrapper:
@@ -48,7 +67,7 @@ class EnvoyWrapper:
 
 class NNSightReplacementModel(TransformersModel):
     d_transcoder: int
-    transcoders: TranscoderSet | CrossLayerTranscoder
+    transcoders: TranscoderSet | CrossLayerTranscoder | MLPSet
     feature_input_locs: list[nn.Module]  # type: ignore
     feature_output_locs: list[nn.Module]  # type: ignore
     attention_locs: list[nn.Module]  # type: ignore
@@ -64,7 +83,7 @@ class NNSightReplacementModel(TransformersModel):
     def from_config(
         cls,
         config: AutoConfig,
-        transcoders: TranscoderSet | CrossLayerTranscoder,  # Accept both
+        transcoders: TranscoderSet | CrossLayerTranscoder | MLPSet,
         **kwargs,
     ) -> "NNSightReplacementModel":
         """Create a NNSightReplacementModel from a given AutoConfig and TranscoderSet
@@ -95,7 +114,7 @@ class NNSightReplacementModel(TransformersModel):
     def from_pretrained_and_transcoders(
         cls,
         model_name: str,
-        transcoders: TranscoderSet | CrossLayerTranscoder,
+        transcoders: TranscoderSet | CrossLayerTranscoder | MLPSet,
         device: torch.device | str = torch.device("cuda"),
         dtype: torch.dtype = torch.float32,
         **kwargs,
@@ -213,7 +232,7 @@ class NNSightReplacementModel(TransformersModel):
 
     def _configure_replacement_model(
         self,
-        transcoder_set: TranscoderSet | CrossLayerTranscoder,
+        transcoder_set: TranscoderSet | CrossLayerTranscoder | MLPSet,
     ):
         self.backend = "nnsight"
         self.eval()
@@ -235,6 +254,23 @@ class NNSightReplacementModel(TransformersModel):
         # appropriate trace context.
         # ------------------------------------------------------------------
         nnsight_config = get_mapping(self.config.architectures[0])  # type: ignore
+
+        self._reads_mlp_neurons = isinstance(transcoder_set, MLPSet)
+        if isinstance(transcoder_set, MLPSet):
+            mlp_mapping = nnsight_config.mlp
+            if mlp_mapping is None:
+                raise NotImplementedError(
+                    f"MLPSet does not support {nnsight_config.model_architecture}"
+                )
+            self._mlp_mapping = mlp_mapping
+
+            def mlp_weights(layer: int) -> MLPWeights:
+                mlp = self._resolve_attr(self._module, mlp_mapping.location.format(layer=layer))
+                return _mlp_weights(mlp, mlp_mapping)  # type: ignore
+
+            for layer in range(self.cfg.n_layers):
+                mlp_weights(layer)  # validate up front
+            transcoder_set.bind(mlp_weights, self.cfg.n_layers)
 
         self._feature_input_pattern, self._feature_input_io = nnsight_config.feature_hook_mapping[
             transcoder_set.feature_input_hook
@@ -315,16 +351,16 @@ class NNSightReplacementModel(TransformersModel):
             # special case to zero out <bos><start_of_turn>user\n for gemmascope 2 (-it) transcoders
             layers = range(self.cfg.n_layers) if activation_layers is None else activation_layers
             for layer in layers:
-                feature_input_loc = self.get_feature_input_loc(layer)
-                transcoder_acts = (
-                    self.transcoders._module.encode_layer(  # type: ignore
-                        feature_input_loc.output,
+                if self._reads_mlp_neurons:
+                    # down_proj's input is the model's live tensor, and is edited in place below
+                    acts = self.get_mlp_neuron_loc(layer).output.clone()
+                else:
+                    acts = self.transcoders._module.encode_layer(  # type: ignore
+                        self.get_feature_input_loc(layer).output,
                         layer,
                         apply_activation_function=apply_activation_function,
                     )
-                    .detach()
-                    .squeeze(0)
-                )
+                transcoder_acts = acts.detach().squeeze(0)
 
                 if not (append and len(activation_matrix[layer]) > 0):  # type:ignore
                     transcoder_acts[self.zero_positions] = 0
@@ -489,14 +525,21 @@ class NNSightReplacementModel(TransformersModel):
         return self.ensure_tokenized(inputs)
 
     @torch.no_grad()
-    def setup_attribution(self, inputs: str | torch.Tensor):
+    def setup_attribution(
+        self,
+        inputs: str | torch.Tensor,
+        mlp_options: MLPAttributionOptions | None = None,
+    ):
         """Precomputes the transcoder activations and error vectors, saving them and the
         token embeddings.
 
         Args:
             inputs (str): the inputs to attribute - hard coded to be a single string (no
                 batching) for now
+            mlp_options: required for a model built with an MLPSet, and None otherwise
         """
+        if (mlp_options is None) != (not self._reads_mlp_neurons):
+            raise ValueError("mlp_options is required for an MLPSet, and only applies to one")
 
         if isinstance(inputs, str):
             tokens = self.ensure_tokenized(inputs)
@@ -510,6 +553,7 @@ class NNSightReplacementModel(TransformersModel):
         mlp_out_cache = [None] * self.cfg.n_layers
 
         transcoders = self.transcoders
+        reads_mlp_neurons = self._reads_mlp_neurons
 
         with self.trace(tokens):
             # The token nodes' vectors are the embedding location's own output, the tensor whose
@@ -517,25 +561,40 @@ class NNSightReplacementModel(TransformersModel):
             # embeddings after that location; Gemma 3 scales by sqrt(d_model) inside its embedding
             # module.
             embedded = save(self.embed_location.output)
-            mlp_in_cache, mlp_out_cache = [], []
-            for feature_input_loc, feature_output_loc in zip(
-                self.feature_input_locs, self.feature_output_locs
-            ):
-                mlp_in_cache.append(feature_input_loc.output)
+            mlp_in_cache, mlp_out_cache, gate_cache, neuron_cache = [], [], [], []
+            for layer in range(self.cfg.n_layers):
+                mlp_in_cache.append(self.get_feature_input_loc(layer).output)
+                # read in execution order: gate, then down_proj input, then the MLP output
+                if reads_mlp_neurons:
+                    gate_cache.append(self.get_mlp_gate_loc(layer).output)
+                    neuron_cache.append(self.get_mlp_neuron_loc(layer).output)
+                feature_output_loc = self.get_feature_output_loc(layer)
 
                 # we expect a dummy dimension 0, but GPT-OSS doesn't have one, so we add it.
-                y = feature_output_loc.output
+                y = feature_output_loc.output  # type: ignore
                 if y.ndim == 2:
                     y = y.unsqueeze(0)  # type: ignore
                 mlp_out_cache.append(y)
 
             mlp_in_cache = save(torch.cat(mlp_in_cache, dim=0))  # type: ignore
             mlp_out_cache = save(torch.cat(mlp_out_cache, dim=0))  # type: ignore
+            if reads_mlp_neurons:
+                gate_cache = save(torch.cat(gate_cache, dim=0))  # type: ignore
+                neuron_cache = save(torch.cat(neuron_cache, dim=0))  # type: ignore
             logits = save(self.output.logits)
 
+        neuron_acts = {}
+        if reads_mlp_neurons:
+            neuron_acts = {
+                "gate_acts": gate_cache,
+                "neuron_acts": neuron_cache,
+                "options": mlp_options,
+            }
         attribution_data = transcoders.compute_attribution_components(
-            mlp_in_cache, self.zero_positions
-        )  # type: ignore
+            mlp_in_cache,
+            self.zero_positions,
+            **neuron_acts,  # type: ignore
+        )
 
         # Compute error vectors
         error_vectors = mlp_out_cache - attribution_data["reconstruction"]
@@ -1014,6 +1073,24 @@ class NNSightReplacementModel(TransformersModel):
         """Dynamically resolve the MLP input hook locations for every layer."""
         for layer in range(self.cfg.n_layers):  # type: ignore
             yield self.get_feature_input_loc(layer)  # type: ignore
+
+    def get_mlp_gate_loc(self, layer: int):
+        """The gate projection's output, the gate pre-activation of an MLPSet's neurons."""
+        return EnvoyWrapper(
+            self._resolve_attr(
+                self, f"{self._mlp_mapping.location.format(layer=layer)}.{self._mlp_mapping.gate}"
+            ),
+            "output",
+        )
+
+    def get_mlp_neuron_loc(self, layer: int):
+        """The down projection's input, the activations of an MLPSet's neurons."""
+        return EnvoyWrapper(
+            self._resolve_attr(
+                self, f"{self._mlp_mapping.location.format(layer=layer)}.{self._mlp_mapping.down}"
+            ),
+            "input",
+        )
 
     def get_feature_output_loc(self, layer: int):
         return self._resolve_attr(self, self._feature_output_pattern.format(layer=layer))

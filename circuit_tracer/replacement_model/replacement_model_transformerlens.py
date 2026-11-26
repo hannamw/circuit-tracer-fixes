@@ -9,13 +9,27 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from transformer_lens import HookedTransformer, HookedTransformerConfig
+from transformer_lens.components.mlps.gated_mlp import GatedMLP
+from transformer_lens.components.mlps.mlp import MLP
 from transformer_lens.hook_points import HookPoint
 
 from circuit_tracer.attribution.context_transformerlens import AttributionContext
-from circuit_tracer.transcoder import TranscoderSet
+from circuit_tracer.transcoder import MLPSet, TranscoderSet
+from circuit_tracer.transcoder.mlp_set import MLPAttributionOptions, MLPWeights
 from circuit_tracer.transcoder.cross_layer_transcoder import CrossLayerTranscoder
 from circuit_tracer.utils import get_default_device
 from circuit_tracer.utils.hf_utils import load_transcoder_from_hub
+
+
+def _mlp_weights(mlp: nn.Module) -> MLPWeights:
+    """Views of a TransformerLens MLP's parameters, in MLPSet's layout."""
+    if not isinstance(mlp, (GatedMLP, MLP)) or getattr(mlp, "hook_mid", None) is not None:
+        raise TypeError(f"MLPSet does not support {type(mlp).__name__}")
+    if isinstance(mlp, GatedMLP):
+        # A gated b_in, added after the product, is zero in every pretrained TransformerLens model
+        return MLPWeights(mlp.W_in.T, mlp.W_out, None, mlp.b_out, mlp.W_gate.T, mlp.act_fn)
+    return MLPWeights(mlp.W_in.T, mlp.W_out, mlp.b_in, mlp.b_out, None, mlp.act_fn)
+
 
 # Type definition for an intervention tuple (layer, position, feature_idx, value)
 Intervention = tuple[
@@ -65,7 +79,7 @@ class ReplacementUnembed(nn.Module):
 
 
 class TransformerLensReplacementModel(HookedTransformer):
-    transcoders: TranscoderSet | CrossLayerTranscoder  # Support both types
+    transcoders: TranscoderSet | CrossLayerTranscoder | MLPSet
     feature_input_hook: str
     feature_output_hook: str
     skip_transcoder: bool
@@ -76,7 +90,7 @@ class TransformerLensReplacementModel(HookedTransformer):
     def from_config(
         cls,
         config: HookedTransformerConfig,
-        transcoders: TranscoderSet | CrossLayerTranscoder,  # Accept both
+        transcoders: TranscoderSet | CrossLayerTranscoder | MLPSet,
         **kwargs,
     ) -> "TransformerLensReplacementModel":
         """Create a TransformerLensReplacementModel from a given HookedTransformerConfig and TranscoderSet
@@ -96,7 +110,7 @@ class TransformerLensReplacementModel(HookedTransformer):
     def from_pretrained_and_transcoders(
         cls,
         model_name: str,
-        transcoders: TranscoderSet | CrossLayerTranscoder,  # Accept both
+        transcoders: TranscoderSet | CrossLayerTranscoder | MLPSet,
         **kwargs,
     ) -> "TransformerLensReplacementModel":
         """Create a TransformerLensReplacementModel from the name of HookedTransformer and TranscoderSet
@@ -162,7 +176,9 @@ class TransformerLensReplacementModel(HookedTransformer):
             **kwargs,
         )
 
-    def _configure_replacement_model(self, transcoder_set: TranscoderSet | CrossLayerTranscoder):
+    def _configure_replacement_model(
+        self, transcoder_set: TranscoderSet | CrossLayerTranscoder | MLPSet
+    ):
         self.backend = "transformerlens"
         transcoder_set.to(self.cfg.device, self.cfg.dtype)
 
@@ -179,6 +195,14 @@ class TransformerLensReplacementModel(HookedTransformer):
 
         for block in self.blocks:
             block.mlp = ReplacementMLP(block.mlp)  # type: ignore
+
+        if isinstance(transcoder_set, MLPSet):
+            for block in self.blocks:
+                _mlp_weights(block.mlp.old_mlp)  # type: ignore  # validate up front
+            transcoder_set.bind(
+                lambda layer: _mlp_weights(self.blocks[layer].mlp.old_mlp),  # type: ignore
+                self.cfg.n_layers,
+            )
 
         self.unembed = ReplacementUnembed(self.unembed)
 
@@ -213,7 +237,7 @@ class TransformerLensReplacementModel(HookedTransformer):
         self.hook_embed.add_hook(enable_gradient, is_permanent=True)  # type: ignore
 
     def _configure_skip_connection(
-        self, block, transcoders: TranscoderSet | CrossLayerTranscoder, layer: int
+        self, block, transcoders: TranscoderSet | CrossLayerTranscoder | MLPSet, layer: int
     ):
         cached = {}
 
@@ -282,14 +306,18 @@ class TransformerLensReplacementModel(HookedTransformer):
             [[] for _ in range(self.cfg.n_layers)] if append else [None] * self.cfg.n_layers
         )
 
+        reads_mlp_neurons = isinstance(self.transcoders, MLPSet)
+        activation_hook = "mlp.old_mlp.hook_post" if reads_mlp_neurons else self.feature_input_hook
+
         def cache_activations(acts, hook, layer):
-            transcoder_acts = (
-                self.transcoders.encode_layer(
+            if reads_mlp_neurons:
+                # hook_post is the model's live tensor, and is edited in place below
+                acts = acts.clone()
+            else:
+                acts = self.transcoders.encode_layer(
                     acts, layer, apply_activation_function=apply_activation_function
                 )
-                .detach()
-                .squeeze(0)
-            )
+            transcoder_acts = acts.detach().squeeze(0)
 
             if not append:
                 transcoder_acts[self.zero_positions] = 0
@@ -304,7 +332,7 @@ class TransformerLensReplacementModel(HookedTransformer):
 
         activation_hooks = [
             (
-                f"blocks.{layer}.{self.feature_input_hook}",
+                f"blocks.{layer}.{activation_hook}",
                 partial(cache_activations, layer=layer),
             )
             for layer in range(self.cfg.n_layers)
@@ -422,14 +450,21 @@ class TransformerLensReplacementModel(HookedTransformer):
         return tokens.to(self.cfg.device)
 
     @torch.no_grad()
-    def setup_attribution(self, inputs: str | torch.Tensor):
+    def setup_attribution(
+        self,
+        inputs: str | torch.Tensor,
+        mlp_options: MLPAttributionOptions | None = None,
+    ):
         """Precomputes the transcoder activations and error vectors, saving them and the
         token embeddings.
 
         Args:
             inputs (str): the inputs to attribute - hard coded to be a single string (no
                 batching) for now
+            mlp_options: required for a model built with an MLPSet, and None otherwise
         """
+        if (mlp_options is None) != (not isinstance(self.transcoders, MLPSet)):
+            raise ValueError("mlp_options is required for an MLPSet, and only applies to one")
 
         if isinstance(inputs, str):
             tokens = self.ensure_tokenized(inputs)
@@ -446,13 +481,32 @@ class TransformerLensReplacementModel(HookedTransformer):
         mlp_out_cache, mlp_out_caching_hooks, _ = self.get_caching_hooks(
             lambda name: self.feature_output_hook in name
         )
-        logits = self.run_with_hooks(tokens, fwd_hooks=mlp_in_caching_hooks + mlp_out_caching_hooks)
+        caching_hooks = mlp_in_caching_hooks + mlp_out_caching_hooks
+
+        reads_mlp_neurons = isinstance(self.transcoders, MLPSet)
+        if reads_mlp_neurons:
+            gate_cache, gate_caching_hooks, _ = self.get_caching_hooks(
+                lambda name: name.endswith("mlp.old_mlp.hook_pre")
+            )
+            neuron_cache, neuron_caching_hooks, _ = self.get_caching_hooks(
+                lambda name: name.endswith("mlp.old_mlp.hook_post")
+            )
+            caching_hooks += gate_caching_hooks + neuron_caching_hooks
+
+        logits = self.run_with_hooks(tokens, fwd_hooks=caching_hooks)
 
         mlp_in_cache = torch.cat(list(mlp_in_cache.values()), dim=0)
         mlp_out_cache = torch.cat(list(mlp_out_cache.values()), dim=0)
 
+        neuron_acts = {}
+        if reads_mlp_neurons:
+            neuron_acts = {
+                "gate_acts": torch.cat(list(gate_cache.values()), dim=0),  # type: ignore
+                "neuron_acts": torch.cat(list(neuron_cache.values()), dim=0),  # type: ignore
+                "options": mlp_options,
+            }
         attribution_data = self.transcoders.compute_attribution_components(
-            mlp_in_cache, self.zero_positions
+            mlp_in_cache, self.zero_positions, **neuron_acts
         )
 
         # Compute error vectors

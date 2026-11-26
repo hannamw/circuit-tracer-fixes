@@ -88,6 +88,17 @@ def main():
     )
     attr_parser.add_argument("--verbose", action="store_true", help="Display progress information.")
     attr_parser.add_argument(
+        "--mlp_k",
+        type=int,
+        help="For MLP configs: neurons kept per layer and position (required for MLP configs).",
+    )
+    attr_parser.add_argument(
+        "--mlp_attribution_mode",
+        choices=["half", "freeze_gate", "freeze_up"],
+        default="half",
+        help="For MLP configs: how edges into gated neurons are computed (default: half).",
+    )
+    attr_parser.add_argument(
         "--lazy-encoder",
         action="store_true",
         help="Enable lazy loading for encoder weights to save memory.",
@@ -241,7 +252,8 @@ def run_attribution(args, parser):
     )
     logging.info(f"Using batch size of {args.batch_size} for backward passes")
 
-    from circuit_tracer import ReplacementModel, attribute
+    from circuit_tracer import MLPAttributionOptions, ReplacementModel, attribute
+    from circuit_tracer.transcoder import MLPSet
     from circuit_tracer.utils.create_graph_files import create_graph_files
     from circuit_tracer.utils.hf_utils import load_transcoder_from_hub
 
@@ -252,6 +264,13 @@ def run_attribution(args, parser):
         lazy_encoder=args.lazy_encoder,
         lazy_decoder=args.lazy_decoder,
     )
+    mlp_options = None
+    if isinstance(transcoder, MLPSet):
+        if args.mlp_k is None:
+            parser.error("--mlp_k is required for MLP configs")
+        else:
+            mlp_options = MLPAttributionOptions(k=args.mlp_k, mode=args.mlp_attribution_mode)
+
     args.model = args.model or config.get("model_name", None)
     if not args.model:
         parser.error("--model must be specified when not provided in transcoder config")
@@ -270,6 +289,7 @@ def run_attribution(args, parser):
         verbose=args.verbose,
         offload=args.offload,
         max_feature_nodes=args.max_feature_nodes,
+        mlp_options=mlp_options,
     )
 
     # Save to file if output path specified

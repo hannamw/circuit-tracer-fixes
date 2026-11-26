@@ -34,6 +34,7 @@ from circuit_tracer.attribution.targets import (
     log_attribution_target_info,
 )
 from circuit_tracer.graph import Graph, compute_partial_influences
+from circuit_tracer.transcoder.mlp_set import MLPAttributionOptions
 from circuit_tracer.replacement_model.replacement_model_transformerlens import (
     TransformerLensReplacementModel,
 )
@@ -52,6 +53,7 @@ def attribute(
     offload: Literal["cpu", "disk", None] = None,
     verbose: bool = False,
     update_interval: int = 4,
+    mlp_options: "MLPAttributionOptions | None" = None,
 ) -> Graph:
     """Compute an attribution graph for *prompt* using TransformerLens backend.
 
@@ -75,6 +77,7 @@ def attribute(
                  or None (no offloading).
         verbose: Whether to show progress information.
         update_interval: Number of batches to process before updating the feature ranking.
+        mlp_options: Required for a model built with an MLPSet, and must be None otherwise.
 
     Returns:
         Graph: Fully dense adjacency (unpruned).
@@ -106,6 +109,7 @@ def attribute(
             verbose=verbose,
             offload_handles=offload_handles,
             update_interval=update_interval,
+            mlp_options=mlp_options,
             logger=logger,
         )
     finally:
@@ -129,6 +133,7 @@ def _run_attribution(
     offload_handles,
     logger,
     update_interval=4,
+    mlp_options=None,
 ):
     start_time = time.time()
     # Phase 0: precompute
@@ -136,7 +141,7 @@ def _run_attribution(
     phase_start = time.time()
     input_ids = model.ensure_tokenized(prompt)
 
-    ctx = model.setup_attribution(input_ids)
+    ctx = model.setup_attribution(input_ids, mlp_options=mlp_options)
     activation_matrix = ctx.activation_matrix
 
     logger.info(f"Precomputation completed in {time.time() - phase_start:.2f}s")

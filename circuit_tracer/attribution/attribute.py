@@ -11,6 +11,7 @@ from circuit_tracer.graph import Graph
 
 if TYPE_CHECKING:
     from circuit_tracer.attribution.targets import TargetSpec
+    from circuit_tracer.transcoder.mlp_set import MLPAttributionOptions
     from circuit_tracer.replacement_model.replacement_model_nnsight import NNSightReplacementModel
     from circuit_tracer.replacement_model.replacement_model_transformerlens import (
         TransformerLensReplacementModel,
@@ -29,6 +30,7 @@ def attribute(
     offload: Literal["cpu", "disk", None] = None,
     verbose: bool = False,
     update_interval: int = 4,
+    mlp_options: "MLPAttributionOptions | None" = None,
 ) -> Graph:
     """Compute an attribution graph for *prompt*.
 
@@ -55,6 +57,7 @@ def attribute(
                  or None (no offloading).
         verbose: Whether to show progress information.
         update_interval: Number of batches to process before updating the feature ranking.
+        mlp_options: Required for a model built with an MLPSet, and must be None otherwise.
 
     Returns:
         Graph: Fully dense adjacency (unpruned).
@@ -74,6 +77,7 @@ def attribute(
             offload=offload,
             verbose=verbose,
             update_interval=update_interval,
+            mlp_options=mlp_options,
         )
     else:
         from .attribute_transformerlens import attribute as attribute_transformerlens
@@ -89,4 +93,5 @@ def attribute(
             offload=offload,
             verbose=verbose,
             update_interval=update_interval,
+            mlp_options=mlp_options,
         )

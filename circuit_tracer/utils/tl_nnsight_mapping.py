@@ -21,6 +21,17 @@ _ATTN_INTERFACE_CALL = (
 
 
 @dataclass
+class MLPMapping:
+    """Location of each layer's gated MLP, act_fn(gate(x)) * up(x) -> down, and its attribute names"""
+
+    location: str
+    gate: str
+    up: str
+    down: str
+    act_fn: str
+
+
+@dataclass
 class TransformerLens_NNSight_Mapping:
     """Mapping specifying important locations in NNSight models, as well as mapping from TL Hook Points to NNSight locations"""
 
@@ -34,6 +45,7 @@ class TransformerLens_NNSight_Mapping:
     feature_hook_mapping: dict[
         str, tuple[str, Literal["input", "output"]]
     ]  # Mapping from (TransformerLens Hook) to a tuple representing an NNSight Envoy location, and whether we want its input or output
+    mlp: MLPMapping | None  # None if MLPSet is unsupported (e.g. MoE)
 
 
 # Create an instance with the original configuration values
@@ -57,8 +69,17 @@ gemma_2_mapping = TransformerLens_NNSight_Mapping(
             "output",
         ),
         "hook_resid_mid": ("model.layers[{layer}].pre_feedforward_layernorm", "input"),
+        "mlp.hook_in": ("model.layers[{layer}].pre_feedforward_layernorm", "output"),
         "hook_mlp_out": ("model.layers[{layer}].post_feedforward_layernorm", "output"),
+        "mlp.hook_out": ("model.layers[{layer}].mlp", "output"),
     },
+    mlp=MLPMapping(
+        location="model.layers[{layer}].mlp",
+        gate="gate_proj",
+        up="up_proj",
+        down="down_proj",
+        act_fn="act_fn",
+    ),
 )
 
 # Create an instance with the original configuration values
@@ -86,7 +107,15 @@ gemma_3_mapping = TransformerLens_NNSight_Mapping(
         "hook_resid_mid": ("model.layers[{layer}].pre_feedforward_layernorm", "input"),
         "mlp.hook_in": ("model.layers[{layer}].pre_feedforward_layernorm", "output"),
         "hook_mlp_out": ("model.layers[{layer}].post_feedforward_layernorm", "output"),
+        "mlp.hook_out": ("model.layers[{layer}].mlp", "output"),
     },
+    mlp=MLPMapping(
+        location="model.layers[{layer}].mlp",
+        gate="gate_proj",
+        up="up_proj",
+        down="down_proj",
+        act_fn="act_fn",
+    ),
 )
 
 # Gemma 3 Conditional (multimodal) mapping
@@ -126,7 +155,15 @@ gemma_3_conditional_mapping = TransformerLens_NNSight_Mapping(
             f"{_gemma3_cond_prefix}.layers[{{layer}}].post_feedforward_layernorm",
             "output",
         ),
+        "mlp.hook_out": (f"{_gemma3_cond_prefix}.layers[{{layer}}].mlp", "output"),
     },
+    mlp=MLPMapping(
+        location=f"{_gemma3_cond_prefix}.layers[{{layer}}].mlp",
+        gate="gate_proj",
+        up="up_proj",
+        down="down_proj",
+        act_fn="act_fn",
+    ),
 )
 
 # Create an instance with the original configuration values
@@ -148,6 +185,13 @@ llama_3_mapping = TransformerLens_NNSight_Mapping(
         "mlp.hook_in": ("model.layers[{layer}].post_attention_layernorm", "output"),
         "mlp.hook_out": ("model.layers[{layer}].mlp", "output"),
     },
+    mlp=MLPMapping(
+        location="model.layers[{layer}].mlp",
+        gate="gate_proj",
+        up="up_proj",
+        down="down_proj",
+        act_fn="act_fn",
+    ),
 )
 
 # Create an instance with the original configuration values
@@ -167,6 +211,13 @@ qwen_3_mapping = TransformerLens_NNSight_Mapping(
         "mlp.hook_in": ("model.layers[{layer}].post_attention_layernorm", "output"),
         "mlp.hook_out": ("model.layers[{layer}].mlp", "output"),
     },
+    mlp=MLPMapping(
+        location="model.layers[{layer}].mlp",
+        gate="gate_proj",
+        up="up_proj",
+        down="down_proj",
+        act_fn="act_fn",
+    ),
 )
 
 
@@ -197,6 +248,7 @@ gpt_oss_mapping = TransformerLens_NNSight_Mapping(
         "mlp.hook_out": (_gpt_oss_mlp_hook, "output"),
         "hook_mlp_out": (_gpt_oss_mlp_hook, "output"),
     },
+    mlp=None,  # MoE, with gate and up fused per expert
 )
 
 

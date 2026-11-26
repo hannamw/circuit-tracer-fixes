@@ -77,4 +77,5 @@ def offload_modules(
         mods = modules
     else:
         mods = [modules]
-    return [offload_fn(module) for module in mods]
+    # Skip modules without parameters, e.g. MLPSet
+    return [offload_fn(module) for module in mods if next(module.parameters(), None) is not None]
